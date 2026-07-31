@@ -3,8 +3,15 @@ package l4proxy
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +20,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"github.com/mholt/caddy-l4/layer4"
 	"go.uber.org/zap"
 )
@@ -676,6 +684,160 @@ func TestHandleProxiesDataToUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Handle returned an error on the success path: %v", err)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handle did not return after the downstream connection was closed")
+	}
+}
+
+// readPlaintextLine reads a single LF-terminated line one byte at a time, so
+// that not a single byte past the line terminator is consumed from the
+// connection (anything after it belongs to the TLS handshake).
+func readPlaintextLine(c net.Conn) (string, error) {
+	var line []byte
+	buf := make([]byte, 1)
+	for {
+		if _, err := c.Read(buf); err != nil {
+			return "", err
+		}
+		if buf[0] == '\n' {
+			return string(line), nil
+		}
+		line = append(line, buf[0])
+		if len(line) > 512 {
+			return "", fmt.Errorf("line too long: %q", line)
+		}
+	}
+}
+
+// testUpstreamTLSConfig returns a server TLS config with a throwaway
+// self-signed certificate for the fake TLS upstream.
+func testUpstreamTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "upstream.local"},
+		DNSNames:     []string{"upstream.local"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+}
+
+// TestProxyProtocolHeaderPrecedesTLSHandshake asserts that, for a TLS
+// upstream with proxy_protocol enabled, the PROXY header is written to the
+// raw TCP stream BEFORE the TLS client handshake — the ordering that PROXY
+// protocol receivers (HAProxy, nginx, Postfix, Dovecot, ...) require.
+func TestProxyProtocolHeaderPrecedesTLSHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for upstream: %v", err)
+	}
+	defer ln.Close()
+
+	serverTLS := testUpstreamTLSConfig(t)
+	headerCh := make(chan string, 1)
+	upstreamErr := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			upstreamErr <- err
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		// the PROXY header must arrive first, in plaintext
+		line, err := readPlaintextLine(c)
+		if err != nil {
+			upstreamErr <- fmt.Errorf("reading PROXY header line: %w", err)
+			return
+		}
+		headerCh <- line
+		// everything after the header must be the TLS client handshake
+		tlsConn := tls.Server(c, serverTLS)
+		if err := tlsConn.Handshake(); err != nil {
+			upstreamErr <- fmt.Errorf("TLS handshake after PROXY header: %w", err)
+			return
+		}
+		upstreamErr <- nil
+		_, _ = io.Copy(tlsConn, tlsConn)
+	}()
+
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	defer cancel()
+
+	h := &Handler{
+		Upstreams: UpstreamPool{{
+			Dial: []string{ln.Addr().String()},
+			TLS:  &reverseproxy.TLSConfig{InsecureSkipVerify: true},
+		}},
+		ProxyProtocol: "v1",
+	}
+	if err := h.Provision(ctx); err != nil {
+		t.Fatalf("provisioning handler: %v", err)
+	}
+
+	// the downstream must be a real TCP pair so the PROXY header can be
+	// built from TCP addresses (a net.Pipe would yield a nil header)
+	downLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for downstream: %v", err)
+	}
+	defer downLn.Close()
+	acceptedCh := make(chan net.Conn, 1)
+	go func() {
+		c, err := downLn.Accept()
+		if err != nil {
+			return
+		}
+		acceptedCh <- c
+	}()
+	downClient, err := net.Dial("tcp", downLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dialing downstream: %v", err)
+	}
+	defer downClient.Close()
+	downServer := <-acceptedCh
+	defer downServer.Close()
+
+	down := layer4.WrapConnection(downServer, nil, zap.NewNop())
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- h.Handle(down, nil) }()
+
+	// data flows through the proxy and the upstream TLS session
+	if _, err := downClient.Write([]byte("ping")); err != nil {
+		t.Fatalf("writing to downstream: %v", err)
+	}
+	_ = downClient.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(downClient, got); err != nil {
+		t.Fatalf("reading echoed bytes: %v", err)
+	}
+	if string(got) != "ping" {
+		t.Fatalf("echo = %q, want %q", got, "ping")
+	}
+
+	header := <-headerCh
+	if !strings.HasPrefix(header, "PROXY TCP4 ") {
+		t.Fatalf("first plaintext line = %q, want a PROXY v1 header", header)
+	}
+	if err := <-upstreamErr; err != nil {
+		t.Fatalf("upstream byte order violated: %v", err)
+	}
+
+	_ = downClient.Close()
+	select {
+	case <-errCh:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Handle did not return after the downstream connection was closed")
 	}

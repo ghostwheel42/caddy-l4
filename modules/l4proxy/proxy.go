@@ -338,41 +338,12 @@ func (h *Handler) dialPeers(upstream *Upstream, repl *caddy.Replacer, down *laye
 		}
 		localAddrs := buildLocalAddrs(resolvedLocalAddrs, dialNetwork, destFam, h.logger)
 
-		if upstream.TLS == nil {
-			up, err = dialWithLocalAddrs(localAddrs, dialNetwork, hostPort)
-		} else {
-			// The prepared config could be nil, if the user enabled but did not customize TLS
-			tlsCfg := upstream.tlsConfig
-			if tlsCfg == nil {
-				tlsCfg = new(tls.Config)
-			}
-			// In any case we adopt the downstream client's TLS ClientHello for the upstream;
-			// i.e. by default, make the client's TLS config as transparent as possible,
-			// except for the server name which is automatically set to the upstream hostname
-			// unless the user explicitly configured it to have a different value
-			if hellos := l4tls.GetClientHelloInfos(down); len(hellos) > 0 {
-				hellos[0].FillTLSClientConfig(tlsCfg)
-			}
-			// If there is a downstream TLS connection and a non-empty negotiated protocol,
-			// the upstream TLS config should have it as the only supported protocol
-			// TODO: Make the upstream application-layer protocol customizable
-			if connStates := l4tls.GetConnectionStates(down); len(connStates) > 0 {
-				nextProto := connStates[0].NegotiatedProtocol
-				if len(nextProto) > 0 {
-					tlsCfg.NextProtos = []string{nextProto}
-				}
-			}
-			// Expand any placeholders in the upstream server name before dialing it;
-			// since the same upstream TLS config is reused for subsequent connections,
-			// we have to clone it if any placeholders in ServerName are expanded
-			valServerName := repl.ReplaceAll(tlsCfg.ServerName, "")
-			if valServerName != tlsCfg.ServerName {
-				newTLSCfg := tlsCfg.Clone()
-				newTLSCfg.ServerName = valServerName
-				tlsCfg = newTLSCfg
-			}
-			up, err = tlsDialWithLocalAddrs(localAddrs, dialNetwork, hostPort, tlsCfg)
-		}
+		// Always dial a raw connection first: if a PROXY protocol header
+		// is configured, it must be written to the raw stream before any
+		// TLS bytes, because receivers (HAProxy, nginx, Postfix, Dovecot,
+		// ...) parse the header at connection establishment, ahead of the
+		// TLS client handshake.
+		up, err = dialWithLocalAddrs(localAddrs, dialNetwork, hostPort)
 		h.logger.Debug("dial upstream",
 			zap.String("remote", down.RemoteAddr().String()),
 			zap.String("upstream", hostPort),
@@ -407,6 +378,49 @@ func (h *Handler) dialPeers(upstream *Upstream, repl *caddy.Replacer, down *laye
 				} else {
 					_, err = header.WriteTo(up)
 				}
+			}
+		}
+
+		// Secure the connection to the upstream, if TLS is configured.
+		if err == nil && upstream.TLS != nil {
+			// The prepared config could be nil, if the user enabled but did not customize TLS
+			tlsCfg := upstream.tlsConfig
+			if tlsCfg == nil {
+				tlsCfg = new(tls.Config)
+			}
+			// In any case we adopt the downstream client's TLS ClientHello for the upstream;
+			// i.e. by default, make the client's TLS config as transparent as possible,
+			// except for the server name which is automatically set to the upstream hostname
+			// unless the user explicitly configured it to have a different value
+			if hellos := l4tls.GetClientHelloInfos(down); len(hellos) > 0 {
+				hellos[0].FillTLSClientConfig(tlsCfg)
+			}
+			// If there is a downstream TLS connection and a non-empty negotiated protocol,
+			// the upstream TLS config should have it as the only supported protocol
+			// TODO: Make the upstream application-layer protocol customizable
+			if connStates := l4tls.GetConnectionStates(down); len(connStates) > 0 {
+				nextProto := connStates[0].NegotiatedProtocol
+				if len(nextProto) > 0 {
+					tlsCfg.NextProtos = []string{nextProto}
+				}
+			}
+			// Expand any placeholders in the upstream server name before dialing it;
+			// since the same upstream TLS config is reused for subsequent connections,
+			// we have to clone it if any placeholders in ServerName are expanded
+			valServerName := repl.ReplaceAll(tlsCfg.ServerName, "")
+			if valServerName != tlsCfg.ServerName {
+				newTLSCfg := tlsCfg.Clone()
+				newTLSCfg.ServerName = valServerName
+				tlsCfg = newTLSCfg
+			}
+			// Handshake eagerly to preserve the error semantics of the
+			// previous eager tls.Dial; the raw conn is not yet tracked in
+			// upConns, so close it here on failure.
+			tlsConn := tls.Client(up, tlsCfg)
+			if err = tlsConn.Handshake(); err != nil {
+				_ = up.Close()
+			} else {
+				up = tlsConn
 			}
 		}
 
@@ -1301,23 +1315,6 @@ func dialWithLocalAddrsContext(ctx context.Context, localAddrs []net.Addr, netwo
 	for _, la := range localAddrs {
 		d := &net.Dialer{LocalAddr: la}
 		conn, err := d.DialContext(ctx, network, addr)
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func tlsDialWithLocalAddrs(localAddrs []net.Addr, network, addr string, cfg *tls.Config) (net.Conn, error) {
-	if len(localAddrs) == 0 {
-		return tls.Dial(network, addr, cfg)
-	}
-
-	var lastErr error
-	for _, la := range localAddrs {
-		d := &net.Dialer{LocalAddr: la}
-		conn, err := tls.DialWithDialer(d, network, addr, cfg)
 		if err == nil {
 			return conn, nil
 		}
